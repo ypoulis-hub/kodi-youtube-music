@@ -121,6 +121,7 @@ YouTube Music does not expose a public auth API for third-party clients. Cookies
 | Login / authentication failed | Cookies missing, wrong path or for the wrong account. Re-export `cookies.txt` from a logged-in browser session. |
 | Cookies expired | Re-export and replace `cookies.txt` — Google rotates auth tokens periodically. |
 | Playback does not start | Check `kodi.log`. System Python with `yt-dlp` is used for stream resolution on Windows; make sure it is installed. |
+| "yt-dlp is too old" / Kodi closed when a track started (older versions) | YouTube changed what old yt-dlp versions get; update yt-dlp (`pip install -U "yt-dlp[default]"`, or `yt-dlp -U` for a standalone binary). The add-on's own downloaded binary updates itself; a pip/system install shows a notification when it is older than 90 days. |
 | Search returns no results | Verify the cookies file is for the correct YouTube Music account. Brand accounts may need profile-switching before exporting. |
 | Lyrics not loading | Lyrics depend on the track. If they are missing on YouTube Music itself, they will be missing here too. |
 | Brand account not visible | Re-export cookies while signed in to the brand account, or switch profiles in YouTube Music settings before exporting. |

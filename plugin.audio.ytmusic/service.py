@@ -75,12 +75,25 @@ class YTMusicService(xbmc.Monitor):
 
     def run(self):
         log('Service started')
+        # First yt-dlp freshness check shortly after startup, then daily
+        # (check_ytdlp_freshness itself is a no-op within 24h of the last one).
+        next_version_check = time.time() + 30
         while not self.abortRequested():
             if self.player.isPlayingAudio():
                 self._check_prefetch()
+            elif time.time() >= next_version_check:
+                next_version_check = time.time() + 3600
+                self._check_ytdlp()
             if self.waitForAbort(2):
                 break
         log('Service stopped')
+
+    def _check_ytdlp(self):
+        try:
+            from lib.resolver import check_ytdlp_freshness
+            check_ytdlp_freshness()
+        except Exception as e:
+            log('yt-dlp version check failed: {}'.format(e))
 
     def _check_prefetch(self):
         """Pre-resolve the next playlist track.

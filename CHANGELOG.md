@@ -4,6 +4,19 @@ All notable changes to **YouTube Music for Kodi** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.11] – 2026-09-06
+
+### Fixed
+- **Kodi closing (Windows) / silent playback failure when starting a track.** YouTube periodically changes which player clients get usable stream URLs; a stale yt-dlp (e.g. 2026.03.17) ends up handing out `ANDROID_VR` URLs that return HTTP 403 to Kodi's open-ended `Range: bytes=0-` request. PAPlayer then fails to create a decoder and, on Windows, Kodi exits with the "two concurrent busydialogs" logic error. Kodi never sees such a URL any more:
+  - Every resolved stream is **probed** the way Kodi will fetch it before it is handed over. If the open-ended request is refused but a small bounded range works, the add-on reports "yt-dlp is too old" with the exact update command instead of letting playback (and Kodi) fall over.
+  - If yt-dlp is the binary the add-on installed itself (`bin/yt-dlp` in the add-on profile), it is **updated on the spot** (`yt-dlp -U`) and the track is re-resolved — no user action needed.
+
+### Added
+- Daily **yt-dlp freshness check** in the background service: the add-on's own binary self-updates when older than 90 days; for pip/system installs a Kodi notification asks you to update (`pip install -U "yt-dlp[default]"`).
+
+### Notes
+- yt-dlp **2026.08.19 or newer** is required for YouTube playback as of September 2026. If you installed yt-dlp yourself, update it.
+
 ## [1.0.10] – 2026-06-14
 
 ### Changed

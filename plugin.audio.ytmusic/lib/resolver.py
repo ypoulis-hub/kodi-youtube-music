@@ -3,7 +3,10 @@
 import subprocess
 import json
 import os
+import re
 import time
+import urllib.error
+import urllib.request
 import xbmc
 import xbmcaddon
 import xbmcgui
@@ -21,6 +24,13 @@ _CACHE_FILE = os.path.join(PROFILE, 'resolver_cache.json')
 
 # Prefetch cache written by the background service (service.py)
 _PREFETCH_FILE = os.path.join(PROFILE, 'prefetch_cache.json')
+
+# yt-dlp older than this is very likely to hand out stream URLs YouTube no
+# longer serves to Kodi (see _probe_stream). Checked at most once a day.
+STALE_DAYS = 90
+VERSION_CHECK_INTERVAL = 24 * 3600
+
+PIP_UPDATE_HINT = 'pip install -U "yt-dlp[default]"'
 
 
 def log(msg):
@@ -150,35 +160,49 @@ def _test_python(candidate):
 
 # ── Resolver cache ──
 
-def _load_cache():
-    """Load cached resolver method/path from a previous plugin invocation."""
+def _read_cache():
     try:
         with open(_CACHE_FILE, 'r') as f:
-            cache = json.load(f)
-        method = cache.get('method')
-        path = cache.get('path')
-        if method and path and os.path.isfile(path):
-            log('Using cached resolver: {} ({})'.format(method, path))
-            return method, path
-    except (IOError, ValueError, KeyError):
+            return json.load(f)
+    except (IOError, ValueError):
+        return {}
+
+
+def _write_cache(cache):
+    try:
+        os.makedirs(os.path.dirname(_CACHE_FILE), exist_ok=True)
+        with open(_CACHE_FILE, 'w') as f:
+            json.dump(cache, f)
+    except IOError:
         pass
+
+
+def _load_cache():
+    """Load cached resolver method/path from a previous plugin invocation."""
+    cache = _read_cache()
+    method = cache.get('method')
+    path = cache.get('path')
+    if method and path and os.path.isfile(path):
+        log('Using cached resolver: {} ({})'.format(method, path))
+        return method, path
     return None, None
 
 
 def _save_cache(method, path):
     """Persist resolver detection so subsequent calls skip subprocess probes."""
-    try:
-        # Resolve to absolute path for reliable cache lookups
-        if not os.path.isabs(path):
-            import shutil
-            resolved = shutil.which(path)
-            if resolved:
-                path = resolved
-        os.makedirs(os.path.dirname(_CACHE_FILE), exist_ok=True)
-        with open(_CACHE_FILE, 'w') as f:
-            json.dump({'method': method, 'path': path}, f)
-    except IOError:
-        pass
+    # Resolve to absolute path for reliable cache lookups
+    if not os.path.isabs(path):
+        import shutil
+        resolved = shutil.which(path)
+        if resolved:
+            path = resolved
+    cache = _read_cache()
+    if cache.get('path') != path:
+        # Different yt-dlp → forget what we knew about its version
+        cache.pop('version', None)
+        cache.pop('version_checked', None)
+    cache.update({'method': method, 'path': path})
+    _write_cache(cache)
 
 
 def _clear_cache():
@@ -306,6 +330,154 @@ def _get_resolver():
     return _resolve_method, _resolve_path
 
 
+# ── yt-dlp freshness ──
+#
+# YouTube regularly changes which player clients get usable stream URLs, and
+# an old yt-dlp ends up handing out URLs that Kodi cannot play (HTTP 403 on
+# open-ended Range requests). PAPlayer then fails to create a decoder and on
+# Windows Kodi exits with the "two concurrent busydialogs" logic error. So:
+# keep the auto-installed binary updated, nag about pip/system installs, and
+# never hand Kodi a URL we haven't verified it can open.
+
+def _run(cmd, timeout):
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+
+
+def _ytdlp_version(method, path):
+    """Return the installed yt-dlp version string ('2026.08.19') or None."""
+    if method == 'ytdlp_cli':
+        cmd = [path, '--version']
+    else:
+        cmd = [path, '-c', 'import yt_dlp; print(yt_dlp.version.__version__)']
+    try:
+        result = _run(cmd, timeout=30)
+        version = result.stdout.strip().splitlines()[-1].strip() if result.stdout.strip() else ''
+        return version if result.returncode == 0 and version else None
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError, IndexError):
+        return None
+
+
+def _version_age_days(version):
+    """yt-dlp versions are dates (YYYY.MM.DD[.n]); return their age in days."""
+    m = re.match(r'(\d{4})\.(\d{2})\.(\d{2})', version or '')
+    if not m:
+        return None
+    try:
+        released = time.mktime((int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                                0, 0, 0, 0, 0, -1))
+    except (ValueError, OverflowError):
+        return None
+    return int((time.time() - released) // 86400)
+
+
+def _is_profile_binary(path):
+    """True if path is the yt-dlp binary we auto-installed into the profile."""
+    try:
+        return os.path.abspath(path).lower().startswith(
+            os.path.abspath(os.path.join(PROFILE, 'bin')).lower())
+    except (TypeError, ValueError):
+        return False
+
+
+def _self_update(path):
+    """Run `yt-dlp -U` on our own binary. Returns the new version or None."""
+    log('Updating yt-dlp binary: {}'.format(path))
+    try:
+        result = _run([path, '-U'], timeout=300)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        log('yt-dlp -U failed: {}'.format(e))
+        return None
+    log('yt-dlp -U: rc={} {}'.format(result.returncode, (result.stdout or result.stderr).strip()[-200:]))
+    version = _ytdlp_version('ytdlp_cli', path)
+    cache = _read_cache()
+    cache.update({'version': version, 'version_checked': time.time()})
+    _write_cache(cache)
+    return version
+
+
+def update_hint(method=None, path=None):
+    """Human-readable instruction for updating the yt-dlp in use."""
+    if method is None:
+        method, path = _get_resolver()
+    if method == 'ytdlp_cli' and path and not _is_profile_binary(path):
+        return 'yt-dlp -U   (or reinstall yt-dlp)'
+    if method == 'python':
+        return PIP_UPDATE_HINT
+    return 'delete {} and restart Kodi to reinstall it'.format(os.path.join(PROFILE, 'bin'))
+
+
+def check_ytdlp_freshness(force=False):
+    """Daily check: self-update our binary, or nag if a system yt-dlp is stale.
+
+    Called by the background service. Returns the version string (or None).
+    """
+    method, path = _get_resolver()
+    if not method:
+        return None
+    cache = _read_cache()
+    if not force and time.time() - cache.get('version_checked', 0) < VERSION_CHECK_INTERVAL:
+        return cache.get('version')
+
+    version = _ytdlp_version(method, path)
+    cache = _read_cache()
+    cache.update({'version': version, 'version_checked': time.time()})
+    _write_cache(cache)
+    age = _version_age_days(version)
+    log('yt-dlp version {} ({} days old)'.format(version, age))
+    if age is None or age <= STALE_DAYS:
+        return version
+
+    if method == 'ytdlp_cli' and _is_profile_binary(path):
+        new = _self_update(path)
+        if new and new != version:
+            xbmcgui.Dialog().notification('YTMusic', 'yt-dlp updated to {}'.format(new),
+                                          xbmcgui.NOTIFICATION_INFO, 5000)
+            return new
+    xbmcgui.Dialog().notification(
+        'YTMusic', 'yt-dlp {} is {} days old - update it'.format(version, age),
+        xbmcgui.NOTIFICATION_WARNING, 8000)
+    return version
+
+
+def _probe_stream(url):
+    """Check that Kodi will be able to open url. Returns 'ok', 'stale' or 'blocked'.
+
+    Kodi's curl opens files with an open-ended "Range: bytes=0-". If that is
+    refused (403) but a small bounded range works, the URL comes from a
+    player client YouTube now restricts — i.e. yt-dlp is too old. Network
+    hiccups during the probe are not held against the URL.
+    """
+    def fetch(rng):
+        req = urllib.request.Request(url, headers={'Range': rng})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status
+
+    try:
+        fetch('bytes=0-')
+        return 'ok'
+    except urllib.error.HTTPError as e:
+        if e.code != 403:
+            log('probe: HTTP {} on open-ended range'.format(e.code))
+            return 'blocked'
+    except (urllib.error.URLError, OSError) as e:
+        log('probe skipped: {}'.format(e))
+        return 'ok'
+
+    try:
+        fetch('bytes=0-1023')
+        log('probe: open-ended range refused but bounded range works -> stale yt-dlp')
+        return 'stale'
+    except urllib.error.HTTPError as e:
+        log('probe: HTTP {} on bounded range too'.format(e.code))
+        return 'blocked'
+    except (urllib.error.URLError, OSError) as e:
+        log('probe skipped: {}'.format(e))
+        return 'ok'
+
+
 # ── Stream resolution ──
 
 def _check_prefetch_file(video_id):
@@ -389,10 +561,36 @@ def get_stream_url(video_id, _skip_prefetch=False):
     url = 'https://music.youtube.com/watch?v={}'.format(video_id)
     log('Resolving stream for video_id={} (method={})'.format(video_id, method))
 
+    stream_url, info = _resolve(method, path, url)
+    status = _probe_stream(stream_url)
+    if status == 'stale' and method == 'ytdlp_cli' and _is_profile_binary(path):
+        # Our own binary — update it on the spot and try once more.
+        pbar = xbmcgui.DialogProgress()
+        pbar.create('YTMusic', 'yt-dlp is outdated - updating...')
+        try:
+            updated = _self_update(path)
+        finally:
+            pbar.close()
+        if updated:
+            stream_url, info = _resolve(method, path, url)
+            status = _probe_stream(stream_url)
+
+    if status == 'stale':
+        version = _ytdlp_version(method, path) or 'unknown'
+        raise RuntimeError(
+            'YouTube no longer serves playable streams to yt-dlp {}.\n'
+            'Update yt-dlp:  {}'.format(version, update_hint(method, path)))
+    if status == 'blocked':
+        raise RuntimeError(
+            'YouTube refused the stream URL (HTTP 403).\n'
+            'Updating yt-dlp usually fixes this:  {}'.format(update_hint(method, path)))
+    return stream_url, info
+
+
+def _resolve(method, path, url):
     if method == 'ytdlp_cli':
         return _resolve_via_cli(path, url)
-    else:
-        return _resolve_via_python(path, url)
+    return _resolve_via_python(path, url)
 
 
 def _resolve_via_cli(ytdlp_path, url):
