@@ -12,7 +12,9 @@
     <setting id="thumb_res" type="enum" label="Cover art resolution" values="544px|800px|1200px|1600px" default="2"/>
   </category>
   <category label="Advanced">
-    <setting id="python_path" type="text" label="Custom Python path (leave empty for auto-detect)" default=""/>
+    <setting id="ytdlp_auto_update" type="bool" label="Keep yt-dlp up to date automatically" default="true"/>
+    <setting type="action" id="update_ytdlp" label="Update yt-dlp now" action="RunPlugin(plugin://plugin.audio.ytmusic/?action=update_ytdlp)"/>
+    <setting id="python_path" type="text" label="Custom Python or yt-dlp path (disables automatic updates)" default=""/>
     <setting id="debug_log" type="bool" label="Enable debug logging" default="false"/>
   </category>
 </settings>

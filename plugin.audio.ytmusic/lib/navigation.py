@@ -96,6 +96,11 @@ class Router:
         run_cookie_setup()
         xbmc.executebuiltin('Container.Refresh')
 
+    def action_update_ytdlp(self, params):
+        """Settings > Advanced > "Update yt-dlp now"."""
+        from lib import resolver
+        xbmcgui.Dialog().ok('YTMusic - yt-dlp', resolver.update_now())
+
 # ── Home ──
 
     def action_home(self, params):

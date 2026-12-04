@@ -65,7 +65,7 @@ Full instructions and one-click landing page: [ypoulis-hub.github.io/kodi-repo](
 
 - Kodi 21 (Omega) or later
 - An active **YouTube Music Premium** subscription
-- Python 3 available on the host (Windows, LibreELEC, Linux, macOS)
+- Nothing else to install: the add-on downloads **yt-dlp** itself and keeps it up to date (Windows, LibreELEC, Linux, macOS). A system Python 3.10+ is used to run it when present; otherwise yt-dlp's self-contained binary is used.
 
 ## Authentication / Login
 
@@ -120,8 +120,8 @@ YouTube Music does not expose a public auth API for third-party clients. Cookies
 |---|---|
 | Login / authentication failed | Cookies missing, wrong path or for the wrong account. Re-export `cookies.txt` from a logged-in browser session. |
 | Cookies expired | Re-export and replace `cookies.txt` — Google rotates auth tokens periodically. |
-| Playback does not start | Check `kodi.log`. System Python with `yt-dlp` is used for stream resolution on Windows; make sure it is installed. |
-| "yt-dlp is too old" / Kodi closed when a track started (older versions) | YouTube changed what old yt-dlp versions get; update yt-dlp (`pip install -U "yt-dlp[default]"`, or `yt-dlp -U` for a standalone binary). The add-on's own downloaded binary updates itself; a pip/system install shows a notification when it is older than 90 days. |
+| Playback does not start | Open the add-on settings → **Advanced → Update yt-dlp now**; the dialog shows the yt-dlp version in use and the latest release. The error dialog and the `[YTMusic] resolver:` lines in `kodi.log` carry yt-dlp's own error message. |
+| "yt-dlp is too old" / Kodi closed when a track started (versions before 1.0.12) | YouTube changed what old yt-dlp versions get. Since 1.0.12 the add-on downloads the latest yt-dlp release by itself (daily check, and right after a failed track). If you turned automatic updates off or set a custom path, update yt-dlp yourself: `pip install -U "yt-dlp[default]"` or `yt-dlp -U`. |
 | Search returns no results | Verify the cookies file is for the correct YouTube Music account. Brand accounts may need profile-switching before exporting. |
 | Lyrics not loading | Lyrics depend on the track. If they are missing on YouTube Music itself, they will be missing here too. |
 | Brand account not visible | Re-export cookies while signed in to the brand account, or switch profiles in YouTube Music settings before exporting. |

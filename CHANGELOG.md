@@ -4,6 +4,26 @@ All notable changes to **YouTube Music for Kodi** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.12] – 2026-12-04
+
+### Changed
+- **The add-on now keeps its own, always-current yt-dlp.** Instead of relying on whatever yt-dlp happens to be installed on the system (and asking you to update it), the add-on downloads the latest official yt-dlp release into its profile folder and switches to it whenever it is newer than the system one. It looks for a new release once a day and immediately after a track fails to resolve, then retries the track. No more manual `pip install -U` on every device.
+  - With a system Python 3.10+ present, yt-dlp's 3 MB portable build is used (run by that Python); otherwise the self-contained binary for the platform (Windows x64 / x86 / ARM64, Linux x64 / ARM64, macOS).
+  - Every download is verified against the release's published SHA-256 checksums and test-run before it replaces the copy in use.
+  - A yt-dlp you installed yourself keeps being used for as long as it is the latest release.
+- **Playback errors now show yt-dlp's actual `ERROR:` line.** Previously the dialog showed the first 200 characters of yt-dlp's output, which for a yt-dlp older than 90 days was only its "your version is old" warning — hiding the real reason.
+- Stream resolution timeout raised from 20 s to 30 s.
+
+### Added
+- **Settings → Advanced → Keep yt-dlp up to date automatically** (on by default).
+- **Settings → Advanced → Update yt-dlp now** — forces a check and shows the yt-dlp version in use and the latest release.
+- Setting a custom Python / yt-dlp path turns automatic updates off for that install (your path is respected).
+
+### Notes
+- After updating, the add-on fetches yt-dlp about 30 seconds after Kodi starts (notification "Now using yt-dlp …"); if the network is not up yet it retries every 5 minutes, and in any case on the first track that fails.
+- Android is not covered by the automatic download (downloaded programs cannot be run there).
+- Verified on Linux x86-64 with real downloads (portable build and self-contained binary). The Windows code path was exercised in simulation only — please report problems with the `[YTMusic] resolver:` lines from `kodi.log`.
+
 ## [1.0.11] – 2026-09-06
 
 ### Fixed

@@ -13,10 +13,10 @@ YouTube Music player for Kodi. Requires a **YouTube Music Premium** account.
 ## Prerequisites
 
 1. **Kodi 19 (Matrix)** or newer (Python 3 required)
-2. **Python packages** (install in Kodi's Python or system Python):
-   ```
-   pip install ytmusicapi yt-dlp
-   ```
+2. **yt-dlp** - nothing to install: the add-on downloads the latest official
+   yt-dlp release into its profile folder and keeps it up to date by itself.
+   A system Python 3.10+ is used to run it when available (faster start);
+   otherwise the self-contained yt-dlp binary is used.
 3. **YouTube Music Premium** account
 
 ## Installation
@@ -45,6 +45,9 @@ YouTube Music player for Kodi. Requires a **YouTube Music Premium** account.
 
 - **"ytmusicapi not installed"**: Run `pip install ytmusicapi` in the Python
   environment Kodi uses.
-- **"yt-dlp not found"**: Run `pip install yt-dlp` or set the path in settings.
+- **Playback fails / "yt-dlp failed"**: open the add-on settings, **Advanced >
+  Update yt-dlp now**. The dialog shows the yt-dlp version in use and the
+  latest release. The error line in the dialog (and `[YTMusic] resolver:` in
+  `kodi.log`) is yt-dlp's own message.
 - **Auth errors**: Delete `oauth.json` from the add-on profile and re-authenticate.
 - **No audio**: Check that your Premium subscription is active.
