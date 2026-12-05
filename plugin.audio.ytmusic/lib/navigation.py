@@ -1,5 +1,6 @@
 """Kodi navigation / menu building for YTMusic."""
 
+import json
 import os
 import sys
 import time
@@ -366,6 +367,12 @@ class Router:
             log(f'Superseded by newer request, exiting silently for {video_id}')
             sys.exit(0)
 
+        rating = params.get('rating', '')
+        window = xbmcgui.Window(10000)
+        window.setProperty('YTMusic.CurrentVideoId', video_id)
+        window.setProperty('YTMusic.CurrentRating',
+                           rating if rating in ('LIKE', 'DISLIKE', 'INDIFFERENT') else '')
+
         li = xbmcgui.ListItem(title or info.get('title', 'Unknown'))
         li.setInfo('music', {
             'title': title or info.get('title', ''),
@@ -387,22 +394,66 @@ class Router:
             watch = api.get_watch_playlist(video_id)
             tracks = watch.get('tracks', [])
             playlist = xbmc.PlayList(xbmc.PLAYLIST_MUSIC)
-            for track in tracks[1:]:  # Skip first (currently playing)
+            queued = 0
+            for track in tracks:
                 tid = track.get('videoId', '')
-                if not tid:
+                # The selected song is normally first, but this is not
+                # guaranteed by every watch response.  Skip it by identity,
+                # rather than by position, so the first recommendation is not
+                # accidentally discarded.
+                if not tid or tid == video_id:
                     continue
                 tname = track.get('title', '')
                 tartist = self._artist_name(track)
                 tthumb = api.get_thumbnails(track)
                 url = self.build_url(action='play', video_id=tid,
-                                     title=tname, artist=tartist, thumb=tthumb)
+                                     title=tname, artist=tartist, thumb=tthumb,
+                                     rating=track.get('likeStatus', ''))
                 li = xbmcgui.ListItem(tname)
                 li.setInfo('music', {'title': tname, 'artist': tartist})
                 if tthumb:
                     li.setArt({'thumb': tthumb})
                 playlist.add(url, li)
+                queued += 1
+            log('Queued {} radio tracks for {}'.format(queued, video_id))
         except Exception as e:
             log(f'Could not queue radio: {e}')
+
+    def action_rate_song(self, params):
+        """Apply a one-click YouTube Music rating change to a song."""
+        video_id = params.get('video_id', '')
+        title = params.get('title', 'this song')
+        rating = params.get('rating', '')
+        messages = {
+            'LIKE': 'Added to Liked Songs: {}'.format(title),
+            'DISLIKE': 'Disliked: {}'.format(title),
+            'INDIFFERENT': 'Rating removed: {}'.format(title),
+        }
+        message = messages.get(rating)
+        if not video_id or not message:
+            raise RuntimeError('Invalid song rating request.')
+
+        api.rate_song(video_id, rating)
+        current = self._current_ytmusic_track()
+        if current and current.get('video_id') == video_id:
+            window = xbmcgui.Window(10000)
+            window.setProperty('YTMusic.CurrentVideoId', video_id)
+            window.setProperty('YTMusic.CurrentRating', rating)
+        xbmcgui.Dialog().notification('YTMusic', message,
+                                      xbmcgui.NOTIFICATION_INFO, 3000)
+        # Refetch the item so its context menu reflects the server's rating.
+        xbmc.executebuiltin('Container.Refresh')
+
+    def action_rate_current_song(self, params):
+        """Rate the currently playing YTMusic track for skin controls."""
+        current = self._current_ytmusic_track()
+        if not current:
+            xbmcgui.Dialog().notification(
+                'YTMusic', 'No YouTube Music track is playing.',
+                xbmcgui.NOTIFICATION_ERROR, 3000)
+            return
+        current['rating'] = params.get('rating', '')
+        self.action_rate_song(current)
 
     # ── Helpers ──
 
@@ -441,6 +492,7 @@ class Router:
             title=title,
             artist=artist,
             thumb=thumb,
+            rating=song.get('likeStatus', ''),
         )
 
         li = xbmcgui.ListItem(label)
@@ -461,13 +513,26 @@ class Router:
             title=title,
             artist=artist,
             thumb=thumb,
+            rating=song.get('likeStatus', ''),
         )
         lyrics_url = self.build_url(
             action='show_lyrics',
             title=title,
             artist=artist,
         )
+        like_status = song.get('likeStatus', 'INDIFFERENT')
+        rating_actions = {
+            'LIKE': [('Unlike Song', 'INDIFFERENT')],
+            'DISLIKE': [('Undo Dislike', 'INDIFFERENT')],
+            'INDIFFERENT': [('Like Song', 'LIKE'), ('Dislike Song', 'DISLIKE')],
+        }.get(like_status, [('Like Song', 'LIKE'), ('Dislike Song', 'DISLIKE')])
+        rating_menu_items = []
+        for label, rating in rating_actions:
+            rating_url = self.build_url(
+                action='rate_song', video_id=video_id, title=title, rating=rating)
+            rating_menu_items.append((label, 'RunPlugin({})'.format(rating_url)))
         li.addContextMenuItems([
+        ] + rating_menu_items + [
             ('Show Lyrics', f'RunPlugin({lyrics_url})'),
             ('Play Radio', f'RunPlugin({radio_url})'),
         ])
@@ -509,6 +574,37 @@ class Router:
                 self._add_dir(title, action='album', browse_id=browse_id, thumb=thumb)
             else:
                 self._add_dir(title, action='noop', thumb=thumb)
+
+    def _current_ytmusic_track(self):
+        """Return current player metadata when it belongs to this add-on."""
+        request = json.dumps({
+            'jsonrpc': '2.0',
+            'method': 'Player.GetItem',
+            'params': {'playerid': 0, 'properties': ['file', 'title']},
+            'id': 1,
+        })
+        try:
+            response = json.loads(xbmc.executeJSONRPC(request))
+            item = response.get('result', {}).get('item', {})
+            # Player.GetItem resolves an add-on URL to its Google stream URL.
+            # The player info label retains the original plugin URL, which is
+            # the reliable source of the YTMusic video ID while playing.
+            file_url = xbmc.getInfoLabel('Player.FilenameAndPath')
+            query = {}
+            if file_url.startswith('plugin://plugin.audio.ytmusic/'):
+                query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(file_url).query))
+            video_id = query.get('video_id', '')
+            if not video_id:
+                video_id = xbmcgui.Window(10000).getProperty('YTMusic.CurrentVideoId')
+            if not video_id:
+                return None
+            return {
+                'video_id': video_id,
+                'title': (xbmc.getInfoLabel('MusicPlayer.Title') or
+                          item.get('title') or query.get('title', 'this song')),
+            }
+        except (RuntimeError, ValueError, TypeError):
+            return None
 
     def _artist_name(self, item):
         artists = item.get('artists')

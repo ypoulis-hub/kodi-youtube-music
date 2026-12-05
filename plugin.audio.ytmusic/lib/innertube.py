@@ -431,6 +431,29 @@ class YTMusicClient:
         resp = self._call('next', body)
         return self._parse_watch_playlist(resp)
 
+    def rate_song(self, video_id, rating):
+        """Set a song's authenticated YouTube Music rating."""
+        endpoints = {
+            'LIKE': 'like/like',
+            'DISLIKE': 'like/dislike',
+            'INDIFFERENT': 'like/removelike',
+        }
+        if not video_id:
+            raise RuntimeError('No video ID was provided.')
+        if rating not in endpoints:
+            raise RuntimeError('Unsupported song rating.')
+
+        response = self._call(endpoints[rating], {
+            'target': {'videoId': video_id},
+        })
+
+        # A gated write can return HTTP 200 while asking the web UI to show an
+        # engagement panel instead of carrying out the requested change.
+        panel = self._nav(response, ['actions', 0, 'showEngagementPanelEndpoint'])
+        if panel is not None:
+            raise RuntimeError('YouTube Music needs browser interaction before it can change this rating.')
+        return response
+
     # ── Parsing helpers ──
 
     def _nav(self, data, keys, default=None):
@@ -567,6 +590,9 @@ class YTMusicClient:
         }
         if video_id:
             item['videoId'] = video_id
+            like_status = self._get_like_status(renderer)
+            if like_status:
+                item['likeStatus'] = like_status
         if browse_id:
             item['browseId'] = browse_id
         if playlist_id:
@@ -713,7 +739,7 @@ class YTMusicClient:
         if not video_id:
             return None
 
-        return {
+        item = {
             'videoId': video_id,
             'title': title,
             'artists': [{'name': artist}] if artist else [],
@@ -721,6 +747,19 @@ class YTMusicClient:
             'duration': duration,
             'thumbnails': thumbs,
         }
+        like_status = self._get_like_status(renderer)
+        if like_status:
+            item['likeStatus'] = like_status
+        return item
+
+    def _get_like_status(self, renderer):
+        """Read YouTube Music's current three-state rating from an item menu."""
+        buttons = self._nav(renderer, ['menu', 'menuRenderer', 'topLevelButtons'], [])
+        for button in buttons or []:
+            status = self._nav(button, ['likeButtonRenderer', 'likeStatus'])
+            if status in ('LIKE', 'DISLIKE', 'INDIFFERENT'):
+                return status
+        return ''
 
     def _parse_album_items(self, resp):
         """Parse library albums."""
@@ -1015,18 +1054,30 @@ class YTMusicClient:
     def _parse_watch_playlist(self, resp):
         """Parse watch/next response for radio queue."""
         tracks = []
-        playlist = self._nav(resp, ['contents', 'singleColumnMusicWatchNextResultsRenderer',
-                                     'tabbedRenderer', 'watchNextTabbedResultsRenderer',
-                                     'tabs', 0, 'tabRenderer', 'content',
-                                     'musicQueueRenderer', 'content',
-                                     'playlistPanelRenderer', 'contents'], [])
+        # The web client has used several nesting layouts for its up-next
+        # panel.  Looking for the renderer itself is both backwards-compatible
+        # with the original path and tolerant of those harmless layout changes.
+        renderers = []
 
-        for item in playlist:
-            renderer = item.get('playlistPanelVideoRenderer')
-            if not renderer:
-                continue
+        def collect(value):
+            if isinstance(value, dict):
+                renderer = value.get('playlistPanelVideoRenderer')
+                if isinstance(renderer, dict):
+                    renderers.append(renderer)
+                for child in value.values():
+                    collect(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child)
+
+        collect(resp)
+        seen_video_ids = set()
+        for renderer in renderers:
 
             video_id = renderer.get('videoId', '')
+            if not video_id or video_id in seen_video_ids:
+                continue
+            seen_video_ids.add(video_id)
             title = self._get_text(renderer.get('title'))
 
             artists_text = ''
@@ -1041,13 +1092,12 @@ class YTMusicClient:
             duration = self._get_text(self._nav(renderer, ['lengthText']))
             thumbs = self._get_thumbnails(renderer.get('thumbnail'))
 
-            if video_id:
-                tracks.append({
-                    'videoId': video_id,
-                    'title': title,
-                    'artists': [{'name': artists_text}] if artists_text else [],
-                    'duration': duration,
-                    'thumbnails': thumbs,
-                })
+            tracks.append({
+                'videoId': video_id,
+                'title': title,
+                'artists': [{'name': artists_text}] if artists_text else [],
+                'duration': duration,
+                'thumbnails': thumbs,
+            })
 
         return {'tracks': tracks}
