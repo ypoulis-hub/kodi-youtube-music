@@ -91,9 +91,9 @@ def get_watch_playlist(video_id):
     return get_client().get_watch_playlist(video_id)
 
 
-def get_stream_url(video_id):
+def get_stream_url(video_id, cancelled=None):
     from lib.resolver import get_stream_url as _resolve
-    return _resolve(video_id)
+    return _resolve(video_id, cancelled=cancelled)
 
 
 def get_history():

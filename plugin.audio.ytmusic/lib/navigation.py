@@ -352,11 +352,17 @@ class Router:
         # Kodi release the handle cleanly and move on.
         _claim_playback(video_id)
 
+        # The resolver watches the claim too: once a newer request exists it
+        # stops (and kills) the yt-dlp run for this track instead of letting
+        # it finish - a burst of Next presses must not pile up resolves.
         try:
-            stream_url, info = api.get_stream_url(video_id)
+            stream_url, info = api.get_stream_url(
+                video_id, cancelled=lambda: not _is_current_claim(video_id))
         except RuntimeError as e:
             if _is_current_claim(video_id):
                 xbmcgui.Dialog().ok('YTMusic - Playback Error', str(e))
+            else:
+                log(f'Superseded by newer request, exiting silently for {video_id}')
             sys.exit(0)
 
         # If a newer Next press has superseded us, bail out before touching

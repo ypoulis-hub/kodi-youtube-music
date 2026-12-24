@@ -65,7 +65,7 @@ Full instructions and one-click landing page: [ypoulis-hub.github.io/kodi-repo](
 
 - Kodi 21 (Omega) or later
 - An active **YouTube Music Premium** subscription
-- Nothing else to install: the add-on downloads **yt-dlp** itself and keeps it up to date (Windows, LibreELEC, Linux, macOS). A system Python 3.10+ is used to run it when present; otherwise yt-dlp's self-contained binary is used.
+- Nothing else to install: the add-on downloads **yt-dlp** and the **Deno** JavaScript runtime that yt-dlp needs for Premium quality, and keeps both up to date (Windows, LibreELEC, Linux, macOS; Deno needs a 64-bit system and takes about 100 MB). A system Python 3.10+ is used to run yt-dlp when present; otherwise yt-dlp's self-contained binary is used.
 
 ## Authentication / Login
 
@@ -73,7 +73,7 @@ The add-on uses YouTube Music browser cookies to authenticate against your Googl
 
 1. Sign in to [music.youtube.com](https://music.youtube.com/) in a desktop browser.
 2. Export the cookies for `music.youtube.com` using any `cookies.txt` extension (e.g. **Get cookies.txt LOCALLY**, **EditThisCookie**).
-3. Place the file at the path the add-on reports on first run (typically `special://profile/cookies.txt`, which resolves to the add-on's user-data directory).
+3. Open the add-on and choose **Import Cookies to Sign In** (or **Settings → Authentication → Re-import cookies.txt**) and select the file. The add-on stores it as `cookies.txt` in its own user-data directory (`userdata/addon_data/plugin.audio.ytmusic/`).
 4. Restart the add-on. Brand accounts are picked up automatically once cookies are valid.
 
 ## Supported Kodi versions
@@ -120,7 +120,7 @@ YouTube Music does not expose a public auth API for third-party clients. Cookies
 |---|---|
 | Login / authentication failed | Cookies missing, wrong path or for the wrong account. Re-export `cookies.txt` from a logged-in browser session. |
 | Cookies expired | Re-export and replace `cookies.txt` — Google rotates auth tokens periodically. |
-| Playback does not start | Open the add-on settings → **Advanced → Update yt-dlp now**; the dialog shows the yt-dlp version in use and the latest release. The error dialog and the `[YTMusic] resolver:` lines in `kodi.log` carry yt-dlp's own error message. |
+| Playback does not start, or plays at 128 kbps instead of Premium quality | Open the add-on settings → **Advanced → Update yt-dlp now / show status**; the dialog shows the yt-dlp version in use, the latest release, the JavaScript runtime and whether Premium quality (signed-in playback) is active. The error dialog and the `[YTMusic] resolver:` lines in `kodi.log` carry yt-dlp's own error message. |
 | "yt-dlp is too old" / Kodi closed when a track started (versions before 1.0.12) | YouTube changed what old yt-dlp versions get. Since 1.0.12 the add-on downloads the latest yt-dlp release by itself (daily check, and right after a failed track). If you turned automatic updates off or set a custom path, update yt-dlp yourself: `pip install -U "yt-dlp[default]"` or `yt-dlp -U`. |
 | Search returns no results | Verify the cookies file is for the correct YouTube Music account. Brand accounts may need profile-switching before exporting. |
 | Lyrics not loading | Lyrics depend on the track. If they are missing on YouTube Music itself, they will be missing here too. |

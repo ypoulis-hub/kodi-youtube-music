@@ -4,6 +4,30 @@ All notable changes to **YouTube Music for Kodi** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.13] – 2026-12-24
+
+### Added
+- **Premium audio quality (256 kbps).** Streams are now resolved signed in with your imported cookies, so Premium accounts get YouTube Music's high-quality formats (Opus, about 256 kbps). Every earlier version resolved streams anonymously and played about 128 kbps, whatever the settings said.
+- **The add-on now keeps its own JavaScript runtime (Deno).** yt-dlp needs an external JavaScript runtime to solve the challenges of YouTube's player — for signing in, and more and more for anonymous playback too. Hardly any Kodi box has one, so the add-on downloads the official Deno release for the platform into its profile folder (once; about 45 MB to download, 100 MB on disk), verifies it against the published SHA-256 checksum, test-runs it, and looks for a newer one once a month. A Deno 2.3+ or Node.js 22+ that is already installed on the system is used as it is.
+- **Settings → Playback → Sign in when playing** (on by default). Turn it off to resolve streams anonymously.
+- **Settings → Advanced → Update yt-dlp now / show status** also shows the JavaScript runtime in use and whether Premium quality is active — or what is missing.
+
+### Changed
+- **The "Audio Quality" setting is now applied** (it was ignored): Best / High play the best stream available, Medium caps at about 128 kbps, Low at about 64 kbps.
+- **Streams are resolved in up to three ways, best first:** signed in, anonymous with the JavaScript runtime, anonymous without it (what all earlier versions did). The first one that yields a stream Kodi can open wins, so a problem with sign-in or with the runtime costs quality or time, not playback.
+- **Skipping quickly through tracks no longer piles up work.** A resolve for a track you have already skipped past is stopped at once (yt-dlp and the runtime are killed), a track you only skip over within 0.6 s is never resolved at all, and when the background service is already resolving the track you start, the add-on waits for that result instead of starting a second yt-dlp for the same track.
+- "Keep yt-dlp up to date automatically" now covers Deno as well.
+
+### Fixed
+- Intermittent `Sign in to confirm you're not a bot` errors and "YouTube no longer serves playable streams to yt-dlp" messages with the *latest* yt-dlp on devices without a JavaScript runtime.
+
+### Notes
+- Your `cookies.txt` is never modified: yt-dlp rewrites the cookie file it is given, so every run gets a private temporary copy that is deleted afterwards.
+- A signed-in resolve takes longer than the old anonymous one — about 7 s on a small x86 box, up to about 20 s while other resolves are running. The next track is still resolved in the background while the current one plays.
+- If signing in keeps failing while anonymous playback works (expired cookies, an account without Premium), the add-on stops trying for 15 minutes, then longer each time, up to a day, and plays standard quality meanwhile. Importing new cookies or "Update yt-dlp now" makes it try again immediately.
+- The automatic Deno download covers Windows x64 / ARM64, Linux x86-64 / ARM64 with a 64-bit userland (e.g. LibreELEC 12) and macOS. It does not cover Android or 32-bit systems (including a 64-bit kernel with 32-bit programs); those keep playing the way 1.0.12 did unless Deno or Node.js is installed on the system.
+- Verified on a real LibreELEC 12 x86-64 device: the add-on installed Deno by itself, resolved signed in and Kodi played Opus at about 256 kbps. The Windows code path has not been run on a real Windows Kodi yet (it is covered by a simulated test that downloads the real Windows build) — please report problems with the `[YTMusic] resolver:` lines from `kodi.log`.
+
 ## [1.0.12] – 2026-12-04
 
 ### Changed

@@ -6,14 +6,15 @@
   </category>
   <category label="Playback">
     <setting id="audio_quality" type="enum" label="Audio Quality" values="Best|High (256kbps)|Medium (128kbps)|Low (64kbps)" default="0"/>
+    <setting id="premium_audio" type="bool" label="Sign in when playing: Premium quality (256 kbps), fewer YouTube blocks" default="true"/>
   </category>
   <category label="Library">
     <setting id="items_per_page" type="enum" label="Items per page" values="25|50|100" default="1"/>
     <setting id="thumb_res" type="enum" label="Cover art resolution" values="544px|800px|1200px|1600px" default="2"/>
   </category>
   <category label="Advanced">
-    <setting id="ytdlp_auto_update" type="bool" label="Keep yt-dlp up to date automatically" default="true"/>
-    <setting type="action" id="update_ytdlp" label="Update yt-dlp now" action="RunPlugin(plugin://plugin.audio.ytmusic/?action=update_ytdlp)"/>
+    <setting id="ytdlp_auto_update" type="bool" label="Keep yt-dlp and Deno up to date automatically" default="true"/>
+    <setting type="action" id="update_ytdlp" label="Update yt-dlp now / show status" action="RunPlugin(plugin://plugin.audio.ytmusic/?action=update_ytdlp)"/>
     <setting id="python_path" type="text" label="Custom Python or yt-dlp path (disables automatic updates)" default=""/>
     <setting id="debug_log" type="bool" label="Enable debug logging" default="false"/>
   </category>

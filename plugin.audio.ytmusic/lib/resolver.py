@@ -3,6 +3,10 @@
 yt-dlp is run as an external program: the add-on's own copy of the official
 release (kept up to date automatically), a yt-dlp installed on the system, or
 the yt_dlp module of a system Python - whichever is newest.
+
+yt-dlp needs a JavaScript runtime to get reliable streams from YouTube, and to
+sign in with the account cookies for Premium quality (256 kbps); the add-on
+keeps its own copy of Deno for that.
 """
 
 import hashlib
@@ -11,12 +15,15 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 import xbmc
 import xbmcaddon
 import xbmcgui
@@ -25,6 +32,7 @@ import xbmcvfs
 ADDON = xbmcaddon.Addon()
 PROFILE = xbmcvfs.translatePath(ADDON.getAddonInfo('profile'))
 BIN_DIR = os.path.join(PROFILE, 'bin')
+COOKIE_FILE = os.path.join(PROFILE, 'cookies.txt')
 
 # How yt-dlp is run. Detected once, then cached across plugin invocations.
 _resolve_method = None   # 'ytdlp_cli' (yt-dlp program) or 'python' (yt_dlp module)
@@ -46,6 +54,26 @@ FAILURE_CHECK_INTERVAL = 600
 STALE_DAYS = 90
 RESOLVE_TIMEOUT = 30
 
+# With a JavaScript runtime yt-dlp also runs YouTube's player script: a few
+# seconds on a PC, far longer on a small ARM box.
+JS_TIMEOUT = 75
+# How long a play request waits for the service when that is already
+# resolving the same track, and when the service's marker counts as abandoned.
+PREFETCH_WAIT = 20
+PREFETCH_MARKER_MAX_AGE = 45
+# When a signed-in resolve fails although an anonymous one works, we stay
+# anonymous for a while instead of making every track pay for both - longer
+# every time it happens.
+PREMIUM_BACKOFF = 900       # 15 min, x4 for every further failure in a row...
+PREMIUM_BACKOFF_MAX = 86400  # ...up to a day (e.g. an account without Premium)
+
+DENO_RELEASES = 'https://github.com/denoland/deno/releases'
+DENO_LATEST_TXT = 'https://dl.deno.land/release-latest.txt'
+DENO_MIN = (2, 3, 0)    # oldest versions yt-dlp accepts
+NODE_MIN = (22, 0, 0)
+JS_CHECK_INTERVAL = 30 * 24 * 3600   # look for a newer Deno once a month
+JS_RETRY_INTERVAL = 6 * 3600         # ...and again this long after a failed install
+
 YTDLP_RELEASES = 'https://github.com/yt-dlp/yt-dlp/releases'
 YTDLP_API_LATEST = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
 HTTP_HEADERS = {'User-Agent': 'Kodi plugin.audio.ytmusic'}
@@ -57,11 +85,56 @@ def log(msg):
     xbmc.log('[YTMusic] resolver: {}'.format(msg), xbmc.LOGINFO)
 
 
-def _run(cmd, timeout):
-    return subprocess.run(
-        cmd, capture_output=True, text=True, timeout=timeout,
-        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-    )
+class Superseded(RuntimeError):
+    """The track being resolved is no longer wanted (the user skipped on)."""
+
+
+def _run(cmd, timeout, cancelled=None):
+    """Run cmd and return the finished process (stdout/stderr as text).
+
+    cancelled: optional callable. As soon as it returns True the program and
+    everything it started is killed and Superseded is raised - a resolve the
+    user has skipped past must not keep the CPU busy.
+    """
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    if cancelled is None:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              creationflags=flags)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            creationflags=flags, start_new_session=(os.name != 'nt'))
+    deadline = time.time() + timeout
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.25)
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            stop = cancelled()
+            if not stop and time.time() < deadline:
+                continue
+            _kill_tree(proc)
+            if stop:
+                raise Superseded('superseded')
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+
+def _kill_tree(proc):
+    """Kill proc and its children (yt-dlp starts the JavaScript runtime)."""
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True,
+                           timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)    # own session -> own process group
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
 
 
 # ── Settings ──
@@ -261,6 +334,8 @@ def _use(method, path, cmd, version=None):
         # Different yt-dlp -> forget what we knew about its version
         cache.pop('version', None)
         cache.pop('version_checked', None)
+        cache.pop('premium_retry_after', None)
+        cache.pop('premium_failures', None)
     cache.update({'method': method, 'path': path, 'cmd': cmd})
     if version:
         cache.update({'version': version, 'version_checked': time.time()})
@@ -417,17 +492,25 @@ def _fetch(url, dest=None, timeout=30):
     raise OSError('download failed: {}'.format(error))
 
 
-def _latest_release():
-    """Tag of the newest stable yt-dlp release ('2026.11.23'), None if offline."""
+def _latest_tag(releases, valid):
+    """Tag of the newest release of a GitHub project, None if it cannot be read."""
     try:
         # /releases/latest redirects to /releases/tag/<tag> - no API quota used
-        req = urllib.request.Request(YTDLP_RELEASES + '/latest', headers=HTTP_HEADERS)
+        req = urllib.request.Request(releases + '/latest', headers=HTTP_HEADERS)
         with urllib.request.urlopen(req, timeout=15) as resp:
             match = re.search(r'/releases/tag/([^/?#]+)', resp.geturl())
-        if match and _version_key(match.group(1)):
+        if match and valid(match.group(1)):
             return match.group(1)
     except (OSError, ValueError) as e:
         log('latest-release lookup failed: {}'.format(e))
+    return None
+
+
+def _latest_release():
+    """Tag of the newest stable yt-dlp release ('2026.11.23'), None if offline."""
+    tag = _latest_tag(YTDLP_RELEASES, _version_key)
+    if tag:
+        return tag
     try:
         data = json.loads(_fetch(YTDLP_API_LATEST, timeout=15).decode('utf-8'))
         tag = data.get('tag_name', '') if isinstance(data, dict) else ''
@@ -527,6 +610,318 @@ def _install_managed(tag):
     finally:
         progress.close()
     return None
+
+
+# ── JavaScript runtime ──
+#
+# yt-dlp has to solve the JavaScript challenges of YouTube's player, and for
+# that it needs an external JavaScript runtime. Without one it is left with
+# the few player clients that still work without - streams that Kodi often
+# cannot open, frequent "confirm you're not a bot" refusals, and no way to
+# sign in, so no 256 kbps Premium formats. Hardly any Kodi box has a runtime,
+# so we keep our own copy of Deno next to yt-dlp. Deno is the runtime yt-dlp
+# recommends: it runs the player script without file or network access.
+# A Deno or Node.js that is already installed on the system is used as it is.
+
+def _signin_enabled():
+    """True if the settings allow signing in and there are cookies to do it with."""
+    return ADDON.getSetting('premium_audio') != 'false' and os.path.isfile(COOKIE_FILE)
+
+
+def _format_selector():
+    """yt-dlp format for the "Audio Quality" setting."""
+    quality = ADDON.getSetting('audio_quality')
+    if quality == '2':      # Medium (128kbps)
+        return 'bestaudio[abr<=160]/bestaudio'
+    if quality == '3':      # Low (64kbps)
+        return 'bestaudio[abr<=70]/bestaudio[abr<=160]/bestaudio'
+    return 'bestaudio'      # Best / High (256kbps)
+
+
+def _semver(text):
+    """'deno 2.9.10 (stable...)' / 'v22.1.0' -> (2, 9, 10) / (22, 1, 0)."""
+    match = re.search(r'(\d+)\.(\d+)\.(\d+)', text or '')
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def _deno_path():
+    return os.path.join(BIN_DIR, 'deno.exe' if os.name == 'nt' else 'deno')
+
+
+def _is_managed(path):
+    return os.path.dirname(os.path.abspath(path)) == os.path.abspath(BIN_DIR)
+
+
+def _js_version(path):
+    """Version tuple printed by the runtime at path, None if it does not run."""
+    try:
+        result = _run([path, '--version'], timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    lines = result.stdout.strip().splitlines()
+    return _semver(lines[0]) if result.returncode == 0 and lines else None
+
+
+def _file_stamp(path):
+    try:
+        info = os.stat(path)
+        return [info.st_size, int(info.st_mtime)]
+    except OSError:
+        return None
+
+
+def _find_js_runtime():
+    """A JavaScript runtime yt-dlp accepts: {'name', 'path', 'version'} or None.
+
+    The answer is cached for as long as that file stays unchanged, so a
+    resolve does not have to start the runtime just to ask for its version.
+    """
+    known = _read_cache().get('js') or {}
+    if known.get('path') and known.get('stamp') and known['stamp'] == _file_stamp(known['path']):
+        return known
+
+    candidates = [('deno', _deno_path(), DENO_MIN)]
+    for name, minimum in (('deno', DENO_MIN), ('node', NODE_MIN)):
+        path = shutil.which(name)
+        if path:
+            candidates.append((name, path, minimum))
+    found = None
+    for name, path, minimum in candidates:
+        if not os.path.isfile(path):
+            continue
+        version = _js_version(path)
+        if version and version >= minimum:
+            found = {'name': name, 'path': path, 'stamp': _file_stamp(path),
+                     'version': '.'.join(str(part) for part in version)}
+            log('JavaScript runtime: {} {} ({})'.format(name, found['version'], path))
+            break
+
+    cache = _read_cache()
+    if found:
+        cache['js'] = found
+    elif 'js' in cache:
+        del cache['js']
+    else:
+        return None
+    _write_cache(cache)
+    return found
+
+
+def _userland_64bit():
+    return sys.maxsize > 2 ** 32
+
+
+def _deno_asset():
+    """Name of the official Deno build that runs on this system, or None."""
+    arch = {'x86_64': 'x86_64', 'amd64': 'x86_64',
+            'aarch64': 'aarch64', 'arm64': 'aarch64'}.get(platform.machine().lower())
+    if not arch:
+        return None
+    if os.name == 'nt':
+        return 'deno-{}-pc-windows-msvc.zip'.format(arch)
+    if xbmc.getCondVisibility('System.Platform.Android'):
+        return None     # Android does not let apps run downloaded programs
+    if sys.platform == 'darwin':
+        return 'deno-{}-apple-darwin.zip'.format(arch)
+    if sys.platform.startswith('linux') and _userland_64bit():
+        # (a 64-bit kernel with 32-bit programs, as on older Raspberry Pi
+        # images, cannot run it)
+        return 'deno-{}-unknown-linux-gnu.zip'.format(arch)
+    return None
+
+
+def _latest_deno():
+    """Tag of the newest Deno release ('v2.9.10'), None if offline."""
+    def valid(tag):
+        return re.match(r'v\d+\.\d+\.\d+$', tag or '')
+
+    tag = _latest_tag(DENO_RELEASES, valid)
+    if tag:
+        return tag
+    try:
+        tag = _fetch(DENO_LATEST_TXT, timeout=15).decode('ascii', 'replace').strip()
+        return tag if valid(tag) else None
+    except (OSError, ValueError) as e:
+        log('latest Deno lookup failed: {}'.format(e))
+        return None
+
+
+def _install_deno(tag):
+    """Download Deno release `tag`, verify it, test-run it, put it in bin/.
+
+    Returns the installed version string, or None.
+    """
+    asset = _deno_asset()
+    if not asset:
+        return None
+    url = '{}/download/{}/{}'.format(DENO_RELEASES, tag, asset)
+    target = _deno_path()
+    stem = 'deno-new-{}-{}'.format(os.getpid(), threading.get_ident())
+    archive = os.path.join(BIN_DIR, stem + '.zip')
+    staged = os.path.join(BIN_DIR, stem + os.path.splitext(target)[1])
+    progress = xbmcgui.DialogProgressBG()
+    progress.create('YTMusic', 'Downloading Deno {} for Premium audio...'.format(tag.lstrip('v')))
+    try:
+        os.makedirs(BIN_DIR, exist_ok=True)
+        # "<hash>  <file>" on Linux/macOS, a PowerShell "Hash : <HASH>" table on Windows
+        sums = _fetch(url + '.sha256sum').decode('utf-8', 'replace').replace('\x00', '')
+        published = re.search(r'\b[0-9a-fA-F]{64}\b', sums)
+        if not published:
+            log('no checksum published for {} - skipped'.format(asset))
+            return None
+        digest = _fetch(url, dest=archive, timeout=60)
+        if digest != published.group(0).lower():
+            log('checksum mismatch for {} - discarded'.format(asset))
+            return None
+        with zipfile.ZipFile(archive) as bundle:
+            with bundle.open(os.path.basename(target)) as src, open(staged, 'wb') as out:
+                shutil.copyfileobj(src, out)
+        if os.name != 'nt':
+            os.chmod(staged, 0o755)
+        version = _js_version(staged)
+        if not version or version < DENO_MIN:
+            log('{} does not run on this system'.format(asset))
+            return None
+        _replace(staged, target)
+        version = '.'.join(str(part) for part in version)
+        cache = _read_cache()
+        cache['js'] = {'name': 'deno', 'path': target, 'version': version,
+                       'stamp': _file_stamp(target)}
+        cache.pop('premium_retry_after', None)
+        cache.pop('premium_failures', None)
+        _write_cache(cache)
+        log('Now using managed Deno {}: {}'.format(version, target))
+        return version
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        log('installing Deno {} failed: {}'.format(tag, e))
+        return None
+    finally:
+        progress.close()
+        for leftover in (archive, staged):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+
+
+def ensure_js_runtime(force=False):
+    """Have a JavaScript runtime ready for yt-dlp; download Deno if the system
+    has none. Called by the background service (never while a track is waiting
+    to play) and by "Update yt-dlp now".
+
+    Returns the runtime in use ({'name', 'path', 'version'}) or None.
+    """
+    runtime = _find_js_runtime()
+    if runtime and not _is_managed(runtime['path']):
+        return runtime      # installed by the user: theirs to keep current
+    if not _auto_update_enabled() or not _deno_asset():
+        return runtime
+
+    now = time.time()
+    cache = _read_cache()
+    if not force:
+        if runtime:
+            last, interval = cache.get('js_checked', 0), JS_CHECK_INTERVAL
+        else:
+            last, interval = cache.get('js_attempt', 0), JS_RETRY_INTERVAL
+        if 0 <= now - last < interval:
+            return runtime
+
+    tag = _latest_deno()
+    if not tag:
+        return runtime      # offline: the service asks again soon
+    cache = _read_cache()
+    cache.update({'js_attempt': now, 'js_checked': now, 'js_latest': tag})
+    _write_cache(cache)
+    if runtime and _semver(runtime['version']) >= _semver(tag):
+        return runtime
+    if _install_deno(tag):
+        return _find_js_runtime()
+    return runtime
+
+
+def js_runtime_due():
+    """True while the JavaScript runtime download has not been tried yet
+    (network not up after boot) - the service then retries soon."""
+    return bool(_auto_update_enabled() and _deno_asset()
+                and not _find_js_runtime() and not _read_cache().get('js_attempt'))
+
+
+def premium_status():
+    """Lines for the settings dialog: the JavaScript runtime, and whether
+    streams are resolved signed in (Premium quality) - or why not."""
+    runtime = _find_js_runtime()
+    if runtime:
+        first = 'JavaScript runtime: {} {}'.format(runtime['name'].capitalize(), runtime['version'])
+    elif not _deno_asset():
+        first = ('JavaScript runtime: none - install Deno 2.3+ or Node.js 22+ '
+                 '(no automatic download for this platform)')
+    elif not _auto_update_enabled():
+        first = 'JavaScript runtime: none - turn on the automatic updates (Advanced) to get Deno'
+    else:
+        first = 'JavaScript runtime: Deno could not be downloaded - check the internet connection'
+
+    if ADDON.getSetting('premium_audio') == 'false':
+        second = 'Premium quality: sign-in is turned off in the settings (Playback)'
+    elif not os.path.isfile(COOKIE_FILE):
+        second = 'Premium quality: sign in first (import cookies.txt)'
+    elif not runtime:
+        second = 'Premium quality: needs the JavaScript runtime'
+    elif ADDON.getSetting('audio_quality') in ('2', '3'):
+        second = 'Signed in ("Audio Quality" limits the bitrate)'
+    else:
+        second = 'Premium quality: on (signed in with your cookies)'
+    return first + '\n' + second
+
+
+def _runtime_args():
+    """yt-dlp arguments that point it at our JavaScript runtime ([] if none)."""
+    runtime = _find_js_runtime()
+    if not runtime:
+        return []
+    # (--no-js-runtimes first: exactly this runtime, not whatever yt-dlp finds)
+    return ['--no-js-runtimes', '--js-runtimes', '{}:{}'.format(runtime['name'], runtime['path'])]
+
+
+def _signin_args():
+    """Extra yt-dlp arguments for a signed-in resolve, None if not possible now."""
+    if not _signin_enabled() or not _find_js_runtime():
+        return None
+    cache = _read_cache()
+    if (0 < cache.get('premium_retry_after', 0) - time.time() <= PREMIUM_BACKOFF_MAX
+            and cache.get('premium_cookies') == _file_stamp(COOKIE_FILE)):
+        return None     # paused after failures (newly imported cookies end the pause)
+    # web_music is the client that carries the Premium formats; leaving the
+    # other clients out saves one more run of the JavaScript runtime per track.
+    return ['--extractor-args', 'youtube:player_client=web_music']
+
+
+def _cookie_copy():
+    """A private copy of cookies.txt for one yt-dlp run. yt-dlp rewrites the
+    cookie file it is given; the add-on's own file must stay as imported, and
+    two runs at once (playback + pre-resolving the next track) must not write
+    to the same file."""
+    os.makedirs(PROFILE, exist_ok=True)
+    handle, path = tempfile.mkstemp(prefix='ytdlp-cookies-', suffix='.txt', dir=PROFILE)
+    with os.fdopen(handle, 'wb') as out, open(COOKIE_FILE, 'rb') as src:
+        shutil.copyfileobj(src, out)
+    return path
+
+
+def _sweep_cookie_copies():
+    """Remove copies left behind by a run that was killed (Kodi shut down)."""
+    try:
+        names = os.listdir(PROFILE)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith('ytdlp-cookies-') and name.endswith('.txt'):
+            path = os.path.join(PROFILE, name)
+            try:
+                if time.time() - os.path.getmtime(path) > 600:
+                    os.remove(path)
+            except OSError:
+                pass
 
 
 # ── Resolver init ──
@@ -670,8 +1065,8 @@ def update_hint():
         return ('update the yt-dlp at your custom path, or clear '
                 '"Custom Python path" in the add-on settings')
     if not _auto_update_enabled():
-        return ('turn on "Keep yt-dlp up to date automatically" in the add-on '
-                'settings (Advanced), or run  ' + PIP_UPDATE_HINT)
+        return ('turn on the automatic updates in the add-on settings '
+                '(Advanced), or run  ' + PIP_UPDATE_HINT)
     return ('the add-on updates yt-dlp by itself - check the internet connection, '
             'or use "Update yt-dlp now" in the add-on settings (Advanced)')
 
@@ -679,6 +1074,7 @@ def update_hint():
 def check_ytdlp_freshness(force=False):
     """Daily check, called by the background service: get the newest yt-dlp,
     and warn if we are stuck on a stale one. Returns the version in use."""
+    _sweep_cookie_copies()
     ensure_latest_ytdlp(force=force)
     method, _path = _get_resolver()
     if not method:
@@ -706,10 +1102,16 @@ def update_now():
     method, path = _get_resolver()
     if not method:
         return 'yt-dlp is not installed and could not be downloaded.\nCheck the internet connection.'
+    cache = _read_cache()
+    if cache.pop('premium_retry_after', None):
+        cache.pop('premium_failures', None)
+        _write_cache(cache)     # give Premium a fresh chance right away
+    ensure_js_runtime(force=True)
     version = _version_of(method, _resolve_cmd) or 'unknown'
     latest = _read_cache().get('latest') or 'unknown (offline?)'
-    return '{}yt-dlp {} in use\nLatest release: {}\n{}'.format(
-        'Updated. ' if changed else '', version, latest, ' '.join(_resolve_cmd or [path]))
+    return '{}yt-dlp {} in use\nLatest release: {}\n{}\n{}'.format(
+        'Updated. ' if changed else '', version, latest, ' '.join(_resolve_cmd or [path]),
+        premium_status())
 
 
 def _probe_stream(url):
@@ -771,52 +1173,77 @@ def _check_prefetch_file(video_id):
     return None
 
 
-def _load_prefetch(video_id):
-    """Check prefetch cache; if the service is still resolving, wait briefly.
+def _load_prefetch(video_id, cancelled=None):
+    """Check the prefetch cache; if the service is resolving this very track
+    right now, wait for it instead of starting a second yt-dlp for the same
+    thing (which would only slow both down).
 
-    The wait is intentionally short and abort-interruptible so a user pressing
-    Next again doesn't get stuck behind a blocking sleep inside Kodi's player
-    thread. If the service hasn't finished in ~3s, we bail out and let the
-    caller resolve directly — the service's result is simply discarded.
+    The wait is abort-interruptible, ends as soon as the user skips on
+    (cancelled), and gives up after PREFETCH_WAIT seconds or when the
+    service's marker looks abandoned - then the caller resolves directly.
     """
     result = _check_prefetch_file(video_id)
     if result:
         return result
 
-    # Check if the background service is currently resolving this video_id
     marker = _PREFETCH_FILE + '.resolving'
-    try:
-        with open(marker, 'r') as f:
-            resolving_vid = f.read().strip()
-    except IOError:
+
+    def service_busy_with_it():
+        try:
+            with open(marker, 'r') as f:
+                if f.read().strip() != video_id:
+                    return False
+            return time.time() - os.path.getmtime(marker) < PREFETCH_MARKER_MAX_AGE
+        except (IOError, OSError):
+            return False
+
+    if not service_busy_with_it():
         return None
 
-    if resolving_vid != video_id:
-        return None
-
-    log('Service is pre-resolving {} — waiting briefly...'.format(video_id))
+    log('Service is pre-resolving {} - waiting for it...'.format(video_id))
     monitor = xbmc.Monitor()
-    for _ in range(3):  # Wait up to ~3 seconds, abort-interruptible
-        if monitor.waitForAbort(1):
+    deadline = time.time() + PREFETCH_WAIT
+    while time.time() < deadline:
+        if monitor.waitForAbort(0.25):
             return None
+        if cancelled and cancelled():
+            raise Superseded('superseded')
         result = _check_prefetch_file(video_id)
         if result:
             return result
-        if not os.path.isfile(marker):
-            # Service finished but no cache — resolution must have failed
-            break
+        if not service_busy_with_it():
+            # Service finished: either the file is there now, or it failed
+            return _check_prefetch_file(video_id)
 
-    log('Prefetch wait timed out for {} — resolving directly'.format(video_id))
+    log('Prefetch wait timed out for {} - resolving directly'.format(video_id))
     return None
 
 
-def get_stream_url(video_id, _skip_prefetch=False):
-    """Resolve a stream URL using the best available method."""
+def _settle(cancelled):
+    """Give a burst of Next presses a moment to pass before starting yt-dlp:
+    tracks the user is only skipping over never get resolved at all."""
+    if not cancelled:
+        return
+    monitor = xbmc.Monitor()
+    for _ in range(3):
+        if cancelled() or monitor.waitForAbort(0.2):
+            raise Superseded('superseded')
+    if cancelled():
+        raise Superseded('superseded')
+
+
+def get_stream_url(video_id, _skip_prefetch=False, cancelled=None):
+    """Resolve a stream URL using the best available method.
+
+    cancelled: optional callable that turns True when this track is no longer
+    wanted (a newer playback request came in); Superseded is raised then.
+    """
     # Check if the background service already resolved this track
     if not _skip_prefetch:
-        prefetch = _load_prefetch(video_id)
+        prefetch = _load_prefetch(video_id, cancelled)
         if prefetch:
             return prefetch
+        _settle(cancelled)
 
     method, _path = _get_resolver()
     if not method:
@@ -832,7 +1259,10 @@ def get_stream_url(video_id, _skip_prefetch=False):
     log('Resolving stream for video_id={} (method={})'.format(video_id, method))
 
     try:
-        return _resolve_checked(url)
+        return _resolve_checked(url, cancelled)
+    except Superseded:
+        log('Stopped resolving {}: superseded by a newer request'.format(video_id))
+        raise
     except RuntimeError as e:
         # Most failures mean YouTube changed something and yt-dlp has a fix
         # out: fetch the newest release now and try once more.
@@ -840,13 +1270,68 @@ def get_stream_url(video_id, _skip_prefetch=False):
         if not ensure_latest_ytdlp(after_failure=True):
             raise
     log('Retrying video_id={} with the updated yt-dlp'.format(video_id))
-    return _resolve_checked(url)
+    return _resolve_checked(url, cancelled)
 
 
-def _resolve_checked(url):
-    """Resolve url and make sure Kodi will be able to open the result."""
+def _resolve_checked(url, cancelled=None):
+    """Resolve url and make sure Kodi will be able to open the result.
+
+    Up to three ways, best first; the first that yields a playable stream wins:
+    signed in (Premium quality), anonymous with the JavaScript runtime, and
+    anonymous without it (all there was before 1.0.13).
+    """
     method, _path = _get_resolver()
-    stream_url, info = _resolve(method, _resolve_cmd, url)
+    runtime = _runtime_args()
+    signin = _signin_args()
+    attempts = []
+    if signin is not None:
+        attempts.append(('signed in', runtime + signin, True))
+    if runtime:
+        attempts.append(('anonymous', runtime, False))
+    attempts.append(('anonymous, no JavaScript runtime' if runtime else 'anonymous', [], False))
+
+    signin_failed = False
+    for position, (label, extra, cookies) in enumerate(attempts):
+        try:
+            result = _resolve_probed(method, url, label, extra, cookies, cancelled)
+        except Superseded:
+            raise
+        except RuntimeError as e:
+            if position == len(attempts) - 1:
+                raise
+            signin_failed = signin_failed or cookies
+            log('Resolve ({}) failed: {} - trying the next way'.format(label, str(e).replace('\n', ' ')))
+            continue
+        if cookies:
+            _premium_worked()
+        elif signin_failed:
+            # Anonymous works, signed-in does not: the problem is on that side.
+            _pause_premium()
+        return result
+
+
+def _pause_premium():
+    cache = _read_cache()
+    failures = cache.get('premium_failures', 0) + 1
+    pause = min(PREMIUM_BACKOFF * 4 ** (failures - 1), PREMIUM_BACKOFF_MAX)
+    cache.update({'premium_failures': failures, 'premium_retry_after': time.time() + pause,
+                  'premium_cookies': _file_stamp(COOKIE_FILE)})
+    _write_cache(cache)
+    log('Not signing in for the next {} minutes (standard quality)'.format(int(pause // 60)))
+
+
+def _premium_worked():
+    cache = _read_cache()
+    if cache.pop('premium_failures', None) is not None:
+        cache.pop('premium_retry_after', None)
+        cache.pop('premium_cookies', None)
+        _write_cache(cache)
+
+
+def _resolve_probed(method, url, label, extra, cookies, cancelled=None):
+    stream_url, info = _resolve(method, _resolve_cmd, url, label, extra, cookies, cancelled)
+    if cancelled and cancelled():
+        raise Superseded('superseded')
     status = _probe_stream(stream_url)
     if status == 'stale':
         raise RuntimeError(
@@ -857,12 +1342,6 @@ def _resolve_checked(url):
             'YouTube refused the stream URL (HTTP 403).\n'
             'A newer yt-dlp usually fixes this: {}'.format(update_hint()))
     return stream_url, info
-
-
-def _resolve(method, cmd, url):
-    if method == 'ytdlp_cli':
-        return _resolve_via_cli(cmd, url)
-    return _resolve_via_python(cmd, url)
 
 
 def _error_summary(stderr):
@@ -876,18 +1355,39 @@ def _error_summary(stderr):
     return (lines[-1] if lines else 'no error output')[:300]
 
 
-def _resolve_via_cli(cmd, url):
-    """Resolve stream by running the yt-dlp program."""
+def _resolve(method, cmd, url, label='anonymous', extra=(), signed_in=False, cancelled=None):
+    """Run yt-dlp for url and return (stream_url, info).
+
+    extra: more yt-dlp arguments; signed_in: also hand it the account cookies.
+    """
+    argv = list(cmd)
+    if method == 'python':
+        argv += ['-m', 'yt_dlp']    # the module has the same command line
+    argv += ['-f', _format_selector(), '-j', '--no-playlist'] + list(extra)
+    cookies = None
     try:
-        result = _run(list(cmd) + ['-f', 'bestaudio', '-j', '--no-playlist', url],
-                      timeout=RESOLVE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError('Stream resolution timed out.')
-    except OSError as e:
-        raise RuntimeError('Cannot run yt-dlp: {}'.format(e))
+        if signed_in:
+            try:
+                cookies = _cookie_copy()
+            except OSError as e:
+                raise RuntimeError('Cannot read cookies.txt: {}'.format(e))
+            argv += ['--cookies', cookies]
+        try:
+            result = _run(argv + [url], timeout=JS_TIMEOUT if extra else RESOLVE_TIMEOUT,
+                          cancelled=cancelled)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('Stream resolution timed out.')
+        except OSError as e:
+            raise RuntimeError('Cannot run yt-dlp: {}'.format(e))
+    finally:
+        if cookies:
+            try:
+                os.remove(cookies)
+            except OSError:
+                pass
 
     if result.returncode != 0:
-        log('yt-dlp CLI error: {}'.format(result.stderr[-600:]))
+        log('yt-dlp error: {}'.format(result.stderr[-600:]))
         raise RuntimeError('yt-dlp failed: {}'.format(_error_summary(result.stderr)))
 
     try:
@@ -906,45 +1406,10 @@ def _resolve_via_cli(cmd, url):
         'artist': data.get('artist', data.get('uploader', '')),
         'duration': data.get('duration', 0),
         'bitrate': data.get('abr', 0),
+        'format': data.get('format_id', ''),
+        'codec': data.get('acodec', ''),
     }
 
-    log('Resolved: {} ({} bps)'.format(stream_url[:80], info.get('bitrate', '?')))
-    return stream_url, info
-
-
-def _resolve_via_python(cmd, url):
-    """Resolve stream by calling yt-dlp as a Python module."""
-    script = (
-        'import yt_dlp, json, sys; '
-        'ydl_opts = {"format": "bestaudio", "quiet": True, "no_warnings": True, "noplaylist": True}; '
-        'ydl = yt_dlp.YoutubeDL(ydl_opts); '
-        'info = ydl.extract_info(sys.argv[1], download=False); '
-        'print(json.dumps({"url": info.get("url",""), "title": info.get("title",""), '
-        '"artist": info.get("artist", info.get("uploader","")), '
-        '"duration": info.get("duration",0), '
-        '"bitrate": info.get("abr",0)}))'
-    )
-
-    try:
-        result = _run(list(cmd) + ['-c', script, url], timeout=RESOLVE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError('Stream resolution timed out.')
-    except OSError as e:
-        raise RuntimeError('Cannot run Python: {}'.format(e))
-
-    if result.returncode != 0:
-        log('yt-dlp error: {}'.format(result.stderr[-600:]))
-        raise RuntimeError('yt-dlp failed: {}'.format(_error_summary(result.stderr)))
-
-    try:
-        info = json.loads(result.stdout.strip())
-    except (json.JSONDecodeError, ValueError):
-        log('Bad yt-dlp output: {}'.format(result.stdout[:200]))
-        raise RuntimeError('yt-dlp returned invalid output.')
-
-    stream_url = info.get('url', '')
-    if not stream_url:
-        raise RuntimeError('No stream URL returned by yt-dlp.')
-
-    log('Resolved: {} ({} bps)'.format(stream_url[:80], info.get('bitrate', '?')))
+    log('Resolved ({}): format {} {} {} kbps - {}'.format(
+        label, info['format'], info['codec'], info['bitrate'] or '?', stream_url[:80]))
     return stream_url, info

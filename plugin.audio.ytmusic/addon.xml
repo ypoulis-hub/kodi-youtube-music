@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addon id="plugin.audio.ytmusic"
        name="YTMusic"
-       version="1.0.12"
+       version="1.0.13"
        provider-name="ypoul">
   <requires>
     <import addon="xbmc.python" version="3.0.1"/>
@@ -16,6 +16,7 @@
     <summary lang="en_GB">YouTube Music player for Premium subscribers</summary>
     <description lang="en_GB">Browse and play your YouTube Music library, playlists, liked songs, and more using your YouTube Music Premium account.</description>
     <platform>all</platform>
+    <news>1.0.13: Premium quality (256 kbps) and more reliable playback. The add-on now downloads the Deno JavaScript runtime that yt-dlp needs (once, about 45 MB, checksum verified) and resolves streams signed in with your cookies. The Audio Quality setting is now applied.</news>
     <license>MIT</license>
     <assets>
       <icon>icon.png</icon>

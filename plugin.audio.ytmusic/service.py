@@ -77,7 +77,8 @@ class YTMusicService(xbmc.Monitor):
         log('Service started')
         # yt-dlp update check shortly after startup (so a new add-on version
         # fetches the latest yt-dlp right away), then daily - the function
-        # itself is a no-op within 24h of the last successful check.
+        # itself is a no-op within 24h of the last successful check. The same
+        # visit fetches the JavaScript runtime (Deno) that yt-dlp needs.
         next_version_check = time.time() + 30
         while not self.abortRequested():
             if self.player.isPlayingAudio():
@@ -91,11 +92,13 @@ class YTMusicService(xbmc.Monitor):
         log('Service stopped')
 
     def _check_ytdlp(self):
-        """Run the yt-dlp update check. Returns True if it should be retried soon."""
+        """Run the yt-dlp / JavaScript runtime update checks. Returns True if
+        they should be retried soon."""
         try:
             from lib import resolver
             resolver.check_ytdlp_freshness()
-            return resolver.release_check_due()
+            resolver.ensure_js_runtime()
+            return resolver.release_check_due() or resolver.js_runtime_due()
         except Exception as e:
             log('yt-dlp version check failed: {}'.format(e))
             return False
